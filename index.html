@@ -149,7 +149,7 @@ $('diffRow').addEventListener('click',e=>{
 });
 function vibrate(p){try{if(navigator.vibrate)navigator.vibrate(p);}catch(e){}}
 
-/* ---- Real carrom sounds: WebAudio synthesis, no audio files ---- */
+/* ---- Real carrom sounds: recorded samples (CC0, Freesound) + synth fallback ---- */
 let AC=null,masterBus=null,noiseBuf=null,activeVoices=0;
 const MAX_VOICES=14;
 function audio(){
@@ -166,10 +166,32 @@ function audio(){
       noiseBuf=AC.createBuffer(1,len,AC.sampleRate);
       const d=noiseBuf.getChannelData(0);
       for(let i=0;i<len;i++)d[i]=Math.random()*2-1;
+      loadSamples();
     }
     if(AC.state==='suspended')AC.resume();
     return AC;
   }catch(e){return null;}
+}
+const SAMPLE_FILES={striker:'sounds/striker-hit.mp3',coin:'sounds/coin-hit.mp3',wall:'sounds/wall-hit.mp3',pocket:'sounds/pocket.mp3'};
+const sampleBufs={};
+function loadSamples(){
+  Object.keys(SAMPLE_FILES).forEach(k=>{
+    fetch(SAMPLE_FILES[k]).then(r=>r.arrayBuffer())
+      .then(b=>AC.decodeAudioData(b))
+      .then(buf=>{sampleBufs[k]=buf;})
+      .catch(()=>{});
+  });
+}
+function playSample(name,gain,rate){
+  const ac=audio();if(!ac||!sampleBufs[name])return false;
+  if(activeVoices>=MAX_VOICES)return true;
+  activeVoices++;
+  const src=ac.createBufferSource();src.buffer=sampleBufs[name];
+  src.playbackRate.value=rate||1;
+  const g=ac.createGain();g.gain.value=gain;
+  src.connect(g).connect(masterBus);src.start();
+  src.onended=()=>{activeVoices=Math.max(0,activeVoices-1);};
+  return true;
 }
 function clamp01(v){return Math.max(0,Math.min(1,v));}
 /* One wooden knock: filtered noise burst (the "tak" attack) + resonant
@@ -212,23 +234,27 @@ function throttled(key,ms){
 /* Striker smacking a coin: sharp, full-bodied wooden TAK. */
 function strikerHitSound(vel){
   const s=clamp01(vel/1150);if(s<0.02||throttled('striker',35))return;
+  if(playSample('striker',0.25+0.85*s,(0.94+0.14*s)*(0.97+Math.random()*0.06)))return;
   knock({gain:0.12+0.75*s,decay:0.07+0.06*s,noiseFreq:2600+1400*s,noiseAmt:1.0,
     modes:[[1750,0.55,1],[2950,0.38,0.7],[4600,0.2,0.45],[720,0.3,1.2]]});
 }
 /* Coin on coin: lighter, higher click. */
 function coinHitSound(vel){
   const s=clamp01(vel/1150);if(s<0.045||throttled('coin',30))return;
+  if(playSample('coin',0.15+0.7*s,(1.05+0.2*s)*(0.97+Math.random()*0.06)))return;
   knock({gain:0.05+0.42*s,decay:0.05+0.04*s,noiseFreq:3400+1600*s,noiseAmt:0.85,
     modes:[[2500,0.4,1],[4100,0.26,0.6],[6300,0.12,0.35]]});
 }
 /* Frame wall: dull wooden thock. */
 function wallSound(vel){
   const s=clamp01(vel/1150);if(s<0.03||throttled('wall',45))return;
+  if(playSample('wall',0.2+0.7*s,(0.9+0.15*s)*(0.97+Math.random()*0.06)))return;
   knock({gain:0.06+0.4*s,decay:0.1+0.05*s,noiseFreq:900+500*s,noiseAmt:0.7,
     modes:[[390,0.6,1.2],[740,0.35,0.8],[1180,0.16,0.5]]});
 }
 /* Coin dropping into the pocket: knock, fall, rattle as it settles. */
 function pocketSound(){
+  if(playSample('pocket',0.95,0.97+Math.random()*0.06))return;
   knock({gain:0.55,decay:0.09,noiseFreq:2200,noiseAmt:0.9,
     modes:[[1500,0.45,1],[2600,0.3,0.6],[520,0.4,1.3]]});
   [0.075,0.14,0.205].forEach((d,i)=>{
@@ -245,6 +271,7 @@ function pocketSound(){
 }
 /* Striker in the pocket: deeper, heavier drop. */
 function foulSound(){
+  if(playSample('pocket',1.0,0.78))return;
   knock({gain:0.7,decay:0.14,noiseFreq:1200,noiseAmt:0.85,
     modes:[[320,0.65,1.4],[610,0.4,1],[980,0.2,0.6]]});
   [0.09,0.17].forEach((d,i)=>{
