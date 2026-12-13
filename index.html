@@ -91,7 +91,6 @@ table.breakdown tr.total td{font-weight:800;color:#ffd98f;border-bottom:0}
 <div id="msg">Choose a mode to start</div>
 <div id="wrap"><canvas id="cv" width="800" height="800"></canvas></div>
 <div id="sliderRow"><label>STRIKER</label><input type="range" id="strikerSlider" min="0" max="1000" value="500" aria-label="Striker position"></div>
-<div class="hint">Slide the striker with the slider or drag it sideways. Then drag back on the board to aim — the dotted guide shows the striker path and where the coin will go. Longer drag, more power; drag back to the start to cancel. Pocket your colour to keep the turn. Queen (50) counts only if covered by a coin on the next shot. First to clear their colour ends the board.</div>
 
 <div class="overlay" id="startOverlay">
   <div class="panel">
@@ -150,27 +149,133 @@ $('diffRow').addEventListener('click',e=>{
 });
 function vibrate(p){try{if(navigator.vibrate)navigator.vibrate(p);}catch(e){}}
 
-let AC=null,lastClick=0;
-function beep(freq,dur,gain,type,slideTo){
-  if(!soundOn)return;
+/* ---- Real carrom sounds: WebAudio synthesis, no audio files ---- */
+let AC=null,masterBus=null,noiseBuf=null,activeVoices=0;
+const MAX_VOICES=14;
+function audio(){
+  if(!soundOn)return null;
   try{
-    AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+    if(!AC){
+      AC=new(window.AudioContext||window.webkitAudioContext)();
+      const comp=AC.createDynamicsCompressor();
+      comp.threshold.value=-14;comp.knee.value=18;comp.ratio.value=12;
+      comp.attack.value=0.001;comp.release.value=0.12;
+      masterBus=AC.createGain();masterBus.gain.value=0.9;
+      masterBus.connect(comp).connect(AC.destination);
+      const len=Math.floor(AC.sampleRate*0.25);
+      noiseBuf=AC.createBuffer(1,len,AC.sampleRate);
+      const d=noiseBuf.getChannelData(0);
+      for(let i=0;i<len;i++)d[i]=Math.random()*2-1;
+    }
     if(AC.state==='suspended')AC.resume();
-    const o=AC.createOscillator(),g=AC.createGain();
-    o.type=type||'sine';o.frequency.setValueAtTime(freq,AC.currentTime);
-    if(slideTo)o.frequency.exponentialRampToValueAtTime(slideTo,AC.currentTime+dur);
-    g.gain.setValueAtTime(gain,AC.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+dur);
-    o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+dur);
-  }catch(e){}
+    return AC;
+  }catch(e){return null;}
 }
-function clickSound(strength){
-  const now=performance.now();if(now-lastClick<45)return;lastClick=now;
-  beep(1600+Math.random()*700,0.045,Math.min(0.15,0.025+strength*0.00012),'triangle',900);
+function clamp01(v){return Math.max(0,Math.min(1,v));}
+/* One wooden knock: filtered noise burst (the "tak" attack) + resonant
+   body modes of the coin/board, decaying fast. */
+function knock(opts){
+  const ac=audio();if(!ac)return;
+  if(activeVoices>=MAX_VOICES)return;
+  activeVoices++;
+  const t=ac.currentTime+(opts.delay||0);
+  const gain=opts.gain, decay=opts.decay||0.09;
+  const out=ac.createGain();out.gain.value=1;out.connect(masterBus);
+  // noise attack
+  const src=ac.createBufferSource();src.buffer=noiseBuf;
+  src.playbackRate.value=0.9+Math.random()*0.25;
+  const bp=ac.createBiquadFilter();bp.type='bandpass';
+  bp.frequency.value=opts.noiseFreq||3000;bp.Q.value=0.9;
+  const ng=ac.createGain();
+  ng.gain.setValueAtTime(gain*(opts.noiseAmt==null?0.9:opts.noiseAmt),t);
+  ng.gain.exponentialRampToValueAtTime(0.0001,t+Math.min(0.035,decay));
+  src.connect(bp).connect(ng).connect(out);
+  src.start(t,Math.random()*0.1);src.stop(t+0.06);
+  // resonant modes
+  (opts.modes||[]).forEach((m,i)=>{
+    const o=ac.createOscillator();o.type='sine';
+    o.frequency.value=m[0]*(0.97+Math.random()*0.06);
+    const og=ac.createGain();
+    const md=decay*(m[2]||1);
+    og.gain.setValueAtTime(gain*m[1],t);
+    og.gain.exponentialRampToValueAtTime(0.0001,t+md);
+    o.connect(og).connect(out);o.start(t);o.stop(t+md+0.02);
+  });
+  setTimeout(()=>{activeVoices=Math.max(0,activeVoices-1);try{out.disconnect();}catch(e){}},((opts.delay||0)+decay+0.15)*1000);
 }
-function pocketSound(){beep(480,0.14,0.18,'sine',300);setTimeout(()=>beep(820,0.2,0.15,'sine'),80);}
-function foulSound(){beep(190,0.3,0.18,'sawtooth',120);}
-function queenSound(){[660,880,1100].forEach((f,i)=>setTimeout(()=>beep(f,0.22,0.15,'sine'),i*110));}
+let lastHitAt={};
+function throttled(key,ms){
+  const now=performance.now();
+  if(lastHitAt[key]&&now-lastHitAt[key]<ms)return true;
+  lastHitAt[key]=now;return false;
+}
+/* Striker smacking a coin: sharp, full-bodied wooden TAK. */
+function strikerHitSound(vel){
+  const s=clamp01(vel/1150);if(s<0.02||throttled('striker',35))return;
+  knock({gain:0.12+0.75*s,decay:0.07+0.06*s,noiseFreq:2600+1400*s,noiseAmt:1.0,
+    modes:[[1750,0.55,1],[2950,0.38,0.7],[4600,0.2,0.45],[720,0.3,1.2]]});
+}
+/* Coin on coin: lighter, higher click. */
+function coinHitSound(vel){
+  const s=clamp01(vel/1150);if(s<0.045||throttled('coin',30))return;
+  knock({gain:0.05+0.42*s,decay:0.05+0.04*s,noiseFreq:3400+1600*s,noiseAmt:0.85,
+    modes:[[2500,0.4,1],[4100,0.26,0.6],[6300,0.12,0.35]]});
+}
+/* Frame wall: dull wooden thock. */
+function wallSound(vel){
+  const s=clamp01(vel/1150);if(s<0.03||throttled('wall',45))return;
+  knock({gain:0.06+0.4*s,decay:0.1+0.05*s,noiseFreq:900+500*s,noiseAmt:0.7,
+    modes:[[390,0.6,1.2],[740,0.35,0.8],[1180,0.16,0.5]]});
+}
+/* Coin dropping into the pocket: knock, fall, rattle as it settles. */
+function pocketSound(){
+  knock({gain:0.55,decay:0.09,noiseFreq:2200,noiseAmt:0.9,
+    modes:[[1500,0.45,1],[2600,0.3,0.6],[520,0.4,1.3]]});
+  [0.075,0.14,0.205].forEach((d,i)=>{
+    knock({delay:d,gain:0.22/(i+1),decay:0.045,noiseFreq:3000-i*500,noiseAmt:0.8,
+      modes:[[2300-i*350,0.35,0.8],[3800-i*500,0.18,0.5]]});
+  });
+  const ac=audio();if(!ac)return;
+  const t=ac.currentTime+0.05,o=ac.createOscillator(),g=ac.createGain();
+  o.type='sine';o.frequency.setValueAtTime(210,t);
+  o.frequency.exponentialRampToValueAtTime(120,t+0.16);
+  g.gain.setValueAtTime(0.22,t);
+  g.gain.exponentialRampToValueAtTime(0.0001,t+0.18);
+  o.connect(g).connect(masterBus);o.start(t);o.stop(t+0.2);
+}
+/* Striker in the pocket: deeper, heavier drop. */
+function foulSound(){
+  knock({gain:0.7,decay:0.14,noiseFreq:1200,noiseAmt:0.85,
+    modes:[[320,0.65,1.4],[610,0.4,1],[980,0.2,0.6]]});
+  [0.09,0.17].forEach((d,i)=>{
+    knock({delay:d,gain:0.2/(i+1),decay:0.06,noiseFreq:1600-i*400,noiseAmt:0.7,
+      modes:[[900-i*200,0.35,0.9],[1700-i*300,0.16,0.5]]});
+  });
+}
+/* Queen: pocket drop plus a bright chime. */
+function queenSound(chimeOnly){
+  if(!chimeOnly)pocketSound();
+  const ac=audio();if(!ac)return;
+  [1318.5,1975.5,2637].forEach((f,i)=>{
+    const t=ac.currentTime+0.06+i*0.09;
+    const o=ac.createOscillator(),g=ac.createGain();
+    o.type='sine';o.frequency.value=f;
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(0.16/(i+1),t+0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+0.55);
+    o.connect(g).connect(masterBus);o.start(t);o.stop(t+0.6);
+  });
+}
+/* Small UI/win tones, routed through the same limiter. */
+function beep(freq,dur,gain,type,slideTo){
+  const ac=audio();if(!ac)return;
+  const o=ac.createOscillator(),g=ac.createGain();
+  o.type=type||'sine';o.frequency.setValueAtTime(freq,ac.currentTime);
+  if(slideTo)o.frequency.exponentialRampToValueAtTime(slideTo,ac.currentTime+dur);
+  g.gain.setValueAtTime(gain,ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001,ac.currentTime+dur);
+  o.connect(g).connect(masterBus);o.start();o.stop(ac.currentTime+dur);
+}
 
 function setupCoins(){
   coins=[];
@@ -396,10 +501,10 @@ function physics(dt){
     }
     if(b.gone)return;
     const lo=EDGE-14+b.r,hi=S-EDGE+14-b.r;
-    if(b.x<lo){b.x=lo;b.vx=Math.abs(b.vx)*0.72;clickSound(Math.abs(b.vx));}
-    if(b.x>hi){b.x=hi;b.vx=-Math.abs(b.vx)*0.72;clickSound(Math.abs(b.vx));}
-    if(b.y<lo){b.y=lo;b.vy=Math.abs(b.vy)*0.72;clickSound(Math.abs(b.vy));}
-    if(b.y>hi){b.y=hi;b.vy=-Math.abs(b.vy)*0.72;clickSound(Math.abs(b.vy));}
+    if(b.x<lo){const iv=Math.abs(b.vx);b.x=lo;b.vx=Math.abs(b.vx)*0.72;wallSound(iv);}
+    if(b.x>hi){const iv=Math.abs(b.vx);b.x=hi;b.vx=-Math.abs(b.vx)*0.72;wallSound(iv);}
+    if(b.y<lo){const iv=Math.abs(b.vy);b.y=lo;b.vy=Math.abs(b.vy)*0.72;wallSound(iv);}
+    if(b.y>hi){const iv=Math.abs(b.vy);b.y=hi;b.vy=-Math.abs(b.vy)*0.72;wallSound(iv);}
   });
   for(let i=0;i<bs.length;i++)for(let j=i+1;j<bs.length;j++){
     const a=bs[i],b=bs[j];
@@ -414,7 +519,7 @@ function physics(dt){
         const imp=-(1+0.92)*vel/(1/ma+1/mb);
         a.vx-=imp*nx/ma;a.vy-=imp*ny/ma;
         b.vx+=imp*nx/mb;b.vy+=imp*ny/mb;
-        clickSound(Math.abs(vel));
+        if(a.type==='striker'||b.type==='striker')strikerHitSound(Math.abs(vel));else coinHitSound(Math.abs(vel));
       }
     }
   }
@@ -422,7 +527,7 @@ function physics(dt){
 function pocket(b,px,py){
   b.gone=true;
   pocketAnims.push({x:b.x,y:b.y,px:px,py:py,r:b.r,type:b.type,t0:performance.now()});
-  b.vx=b.vy=0;shotPocketed.push(b.type);pocketSound();vibrate(35);
+  b.vx=b.vy=0;shotPocketed.push(b.type);if(b.type==='queen')queenSound();else if(b.type==='striker')foulSound();else pocketSound();vibrate(35);
 }
 function anyMoving(){return bodies().some(b=>b.vx!==0||b.vy!==0);}
 
@@ -444,7 +549,7 @@ function endShot(){
   if(own)notes.push(playerName(turn)+' pockets '+own);
   if(opp)notes.push(playerName(1-turn)+' gets '+opp+' (wrong colour)');
   if(queenState==='pending'&&queenBy===turn){
-    if(own>0&&!strikerIn){scores[turn]+=50;queenPts[turn]=50;queenState='done';notes.push('Queen covered! +50');queenSound();}
+    if(own>0&&!strikerIn){scores[turn]+=50;queenPts[turn]=50;queenState='done';notes.push('Queen covered! +50');queenSound(true);}
     else{returnQueen();queenState='board';queenBy=-1;notes.push('Queen not covered — back to centre');}
   }
   if(queenIn&&queenState==='board'){
@@ -452,7 +557,7 @@ function endShot(){
     else{queenState='pending';queenBy=turn;notes.push('Queen pocketed — cover it next shot!');}
   }
   if(strikerIn){
-    fouls[turn]++;foulSound();vibrate([80,40,80]);
+    fouls[turn]++;vibrate([80,40,80]);
     notes.push('Striker pocketed — foul!');
     if(pocketedCount[turn]>0){
       pocketedCount[turn]--;scores[turn]-=10;returnCoin(ownType);
